@@ -1115,6 +1115,25 @@ def _fp16_linear_wanted(x):
             and x.dtype == torch.float16 and x.is_cuda)
 
 
+def linear_fp16_accumulation(linear, x):
+    """``linear(x)`` for a bf16 stream through kitchen's fp16-accumulate GEMM, if the user opted into fp16 accumulation and the layer allows it.
+
+    bf16 keeps fp32's range and fp16 does not, so every row that could overflow is scaled down by a power of two first and its result scaled back up, both
+    exact: a sum of products, and any part of it, is at most the product of the norms of the row and of the weight's longest row."""
+    if (not getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False) or x.dtype != torch.bfloat16 or not x.is_cuda or x.dim() != 2
+            or x.shape[0] < 512 or linear.bias is not None or isinstance(linear.weight, QuantizedTensor)
+            or comfy.model_management.in_training or getattr(linear, "comfy_force_forward", False)):
+        return linear(x)
+    run_every_op()
+    with CastBiasWeightContext(linear, x, offloadable=True) as (weight, _):
+        limit = torch.linalg.vector_norm(weight, dim=1, dtype=torch.float32).max() * torch.linalg.vector_norm(x, dim=1, keepdim=True, dtype=torch.float32)
+        scale = torch.exp2(torch.ceil(torch.log2(limit / 32768.0)).clamp_(min=0.0))
+        x = torch.div(x, scale, out=torch.empty(x.shape, dtype=torch.float16, device=x.device))
+        out = quant_ops.ck.fp16_linear(x, weight.to(torch.float16))
+        # both types are two bytes wide: convert in place
+        return torch.mul(out, scale, out=out.view(torch.bfloat16))
+
+
 def _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps,
                                    residual, residual_scale):
     if comfy.model_management.in_training or not isinstance(weight, QuantizedTensor):

@@ -20,8 +20,12 @@ output with no final norm). Vision-pad positions carry adaLN token tag 0
 returned alongside the embeddings as "minimax_token_tags".
 """
 
+import contextlib
+
 import torch
 import torch.nn.functional as F
+import comfy.ldm.minimax.parallel as parallel
+import comfy.multigpu_split
 import comfy.ops
 import comfy.sd1_clip
 from .qwen3vl import Qwen3VL, Qwen3VLSDTokenizer
@@ -78,8 +82,14 @@ def token_tags_from_embeds_info(seq_len, embeds_info):
 
 class MiniMaxQwen3VL(Qwen3VL):
     model_type = "qwen3vl_32b"
+    # set while several GPUs share the encoder: a comfy.multigpu_split.Split of the MiniMaxQwen3VL copies
+    split = None
+    # with it: features of the prompt's pictures, by id of the picture's embed
+    embedded = None
 
     def preprocess_embed(self, embed, device):
+        if self.embedded is not None and id(embed) in self.embedded:
+            return self.embedded[id(embed)]
         if embed["type"] == "image" and embed.get("minimax_video_block", False):
             flatten, grid = process_video_block(embed["data"])
             merged, deepstack = self.visual(flatten.to(device, dtype=torch.float32), grid)
@@ -91,6 +101,11 @@ class MiniMaxQwen3VL(Qwen3VL):
                 dtype=None, embeds_info=[], **kwargs):
         seq = embeds.shape[1] if embeds is not None else input_ids.shape[1]
         self.last_token_tags = token_tags_from_embeds_info(seq, embeds_info)
+        if (self.split is not None and embeds is not None and embeds.shape[0] == 1 and seq >= parallel.MIN_TEXT_TOKENS
+                and attention_mask is None and intermediate_output is None and len(kwargs) == 0):
+            split = comfy.multigpu_split.Split(self.split.devices, [copy.model for copy in self.split.models], self.split.pool)
+            x = parallel.run_text_layers(split, self.model, embeds, *self.build_image_inputs(embeds, embeds_info))
+            return (x if self.model.norm is None else self.model.norm(x)), None
         return super().forward(input_ids, attention_mask=attention_mask, embeds=embeds,
                                num_tokens=num_tokens, intermediate_output=intermediate_output,
                                final_layer_norm_intermediate=final_layer_norm_intermediate,
@@ -139,6 +154,16 @@ class MiniMaxH3ClipModel(comfy.sd1_clip.SDClipModel):
                          model_class=model_class, enable_attention_masks=False,
                          return_attention_masks=False, model_options=model_options)
 
+    def process_tokens(self, tokens, device):
+        split = self.transformer.split
+        pictures = [] if split is None else [t for prompt in tokens for t in prompt if isinstance(t, dict) and t.get("type") == "image"]
+        if len(pictures) < 2:
+            return super().process_tokens(tokens, device)
+        with contextlib.closing(split.ordered_map(len(pictures), lambda rank, i: split.models[rank].preprocess_embed(pictures[i], split.devices[rank]))) as features:
+            embedded = {id(picture): feature for picture, feature in zip(pictures, features)}
+        with parallel.attribute(self.transformer, "embedded", embedded):
+            return super().process_tokens(tokens, device)
+
     def encode_token_weights(self, token_weight_pairs):
         out = super().encode_token_weights(token_weight_pairs)
         tags = getattr(self.transformer, "last_token_tags", None)
@@ -158,6 +183,12 @@ class MiniMaxH3TEModel(comfy.sd1_clip.SD1ClipModel):
     def __init__(self, device="cpu", dtype=None, model_options={}):
         super().__init__(device=device, dtype=dtype, name="qwen3vl_32b",
                          clip_model=MiniMaxH3ClipModel, model_options=model_options)
+
+    @contextlib.contextmanager
+    def multigpu_split(self, split):
+        copies = [getattr(model, model.clip).transformer for model in split.models]
+        with parallel.attribute(copies[0], "split", comfy.multigpu_split.Split(split.devices, copies, split.pool)):
+            yield
 
 
 class PH3ImageTEModel(comfy.sd1_clip.SD1ClipModel):

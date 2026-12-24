@@ -40,6 +40,7 @@ import comfy.utils
 import comfy.checkpoint_convert
 import comfy.ops
 import comfy.model_prefetch
+import comfy.multigpu_split
 import comfy.storage
 
 from . import clip_vision
@@ -394,7 +395,8 @@ class CLIP:
                     # apply appropriate hooks with values that match new hook_keyframe
                     self.patcher.patch_hooks(all_hooks)
                     # perform encoding as normal
-                    o = self.cond_stage_model.encode_token_weights(tokens)
+                    with comfy.multigpu_split.split_work(self.patcher):
+                        o = self.cond_stage_model.encode_token_weights(tokens)
                     cond, pooled = o[:2]
                     pooled_dict = {"pooled_output": pooled}
                     if len(o) > 2:
@@ -426,7 +428,7 @@ class CLIP:
         device = self.patcher.load_device
         self.cond_stage_model.set_clip_options({"execution_device": device})
 
-        with model_management.cuda_device_context(device):
+        with model_management.cuda_device_context(device), comfy.multigpu_split.split_work(self.patcher):
             o = self.cond_stage_model.encode_token_weights(tokens)
 
         cond, pooled = o[:2]
@@ -1348,7 +1350,8 @@ class VAE:
         return self.process_output(comfy.utils.tiled_scale_multidim(samples, decode_fn, tile=(tile_t, tile_x, tile_y), overlap=overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, index_formulas=self.upscale_index_formula, output_device=self.output_device))
 
     def _decode_tiled_owned(self, samples, **kwargs):
-        out = self.first_stage_model.decode_tiled(samples.to(self.vae_dtype).to(self.device), **kwargs)
+        with comfy.multigpu_split.split_work(self.patcher):
+            out = self.first_stage_model.decode_tiled(samples.to(self.vae_dtype).to(self.device), **kwargs)
         return self.process_output(out.to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True))
 
     def encode_tiled_(self, pixel_samples, tile_x=512, tile_y=512, overlap = 64):
@@ -1389,7 +1392,8 @@ class VAE:
 
     def _encode_tiled_owned(self, pixel_samples, **kwargs):
         x = self.process_input(pixel_samples).to(self.vae_dtype).to(self.device)
-        out = self.first_stage_model.encode_tiled(x, **kwargs)
+        with comfy.multigpu_split.split_work(self.patcher):
+            out = self.first_stage_model.encode_tiled(x, **kwargs)
         return out.to(device=self.output_device, dtype=self.vae_output_dtype())
 
     def _owned_tiled_args(self, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
@@ -1441,7 +1445,8 @@ class VAE:
                 for x in range(0, samples_in.shape[0], batch_number):
                     samples = samples_in[x:x + batch_number].to(device=self.device, dtype=self.vae_dtype)
                     if preallocated:
-                        self.first_stage_model.decode(samples, output_buffer=pixel_samples[x:x+batch_number], **vae_options)
+                        with comfy.multigpu_split.split_work(self.patcher):
+                            self.first_stage_model.decode(samples, output_buffer=pixel_samples[x:x+batch_number], **vae_options)
                     else:
                         out = self.first_stage_model.decode(samples, **vae_options).to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True)
                         if pixel_samples is None:
@@ -1584,7 +1589,8 @@ class VAE:
                 for x in range(0, pixel_samples.shape[0], batch_number):
                     pixels_in = self.process_input(pixel_samples[x:x + batch_number]).to(self.vae_dtype)
                     if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
-                        out = self.first_stage_model.encode(pixels_in, device=self.device)
+                        with comfy.multigpu_split.split_work(self.patcher):
+                            out = self.first_stage_model.encode(pixels_in, device=self.device)
                     else:
                         pixels_in = pixels_in.to(self.device)
                         out = self.first_stage_model.encode(pixels_in)

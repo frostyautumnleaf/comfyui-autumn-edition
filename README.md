@@ -46,6 +46,22 @@ ComfyUI is the AI creation engine for visual professionals who demand control ov
 - Configure additional model locations with [`extra_model_paths.yaml`](extra_model_paths.yaml.example).
 - Support for saving and loading high bit depth images and videos: 16 bit PNG images, 32 bit EXR, 10 bit AVIF are supported and more, including HDR.
 
+## Autumn Edition
+
+This version of ComfyUI can run one MiniMax H3 generation on several GPUs at once. Everything else works as in the [official ComfyUI](https://github.com/Comfy-Org/ComfyUI).
+
+| Node | Put it after | What it splits |
+| --- | --- | --- |
+| `MiniMax H3 Multi-GPU` | the model loader, LoRAs and other model patches | every sampling step |
+| `MiniMax H3 Multi-GPU Text Encoder` | the CLIP loader | the text encoder and the reference pictures it reads |
+| `MiniMax H3 Multi-GPU VAE` | the VAE loader | encoding reference images and videos, and decoding the video |
+
+- The GPUs share the work of each block and swap attention data: no step, token or attention is skipped.
+- Long prompts run through the text encoder with 16-bit factors and 32-bit sums instead of all 32-bit, about three times as fast. That changes its output by about 0.2%.
+- Shares follow each GPU's measured speed, so cards of different speeds, or ones that run hot, can work together.
+- All GPUs stream the weights from one copy in system RAM. Without enough RAM for the model, or with `--fast-disk`, each GPU reads them from disk on its own.
+- Only CUDA GPUs are supported, and `--cuda-device` must include every GPU to use. `max_gpus` 0 uses all of them.
+
 ## Products
 
 | Product | Who it's for |

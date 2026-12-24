@@ -157,6 +157,10 @@ class TimeEmbedder(nn.Module):
         return self.proj_out(nn.functional.silu(self.proj_in(emb)))
 
 
+def linear(layer, x):
+    return comfy.ops.linear_fp16_accumulation(layer, x)
+
+
 def rope_rotation_table(angles, dtype):
     """[S, rot_dim] pair angles -> [1, S, 1, rot_dim/2, 2, 2] rotation matrices."""
     half = angles.shape[-1] // 2
@@ -184,7 +188,7 @@ class Attention(nn.Module):
 
     def forward(self, x, rope_freqs=None, transformer_options={}):
         s = x.shape[0]
-        q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
+        q, k, v = linear(self.qkv_proj, x).split(self.heads * self.head_dim, dim=-1)
         v = v.view(s, self.heads, self.head_dim)
         if rope_freqs is not None:
             # fused per-head RMSNorm + partial split-half rope, in place on the qkv buffer
@@ -209,7 +213,7 @@ class Attention(nn.Module):
         k = AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
         v = AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
         out = optimized_attention(q, k, v, self.heads, preferred_attention=self.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options)
-        return self.out_proj(out.squeeze(0))
+        return linear(self.out_proj, out.squeeze(0))
 
 
 class MLP(nn.Module):
@@ -219,7 +223,7 @@ class MLP(nn.Module):
         self.fc2 = operations.Linear(ffn, hidden, bias=False, dtype=dtype, device=device)
 
     def forward(self, x):
-        return comfy.ops.linear_input_act(self.fc2, self.fc1(x), "swiglu")
+        return comfy.ops.linear_input_act(self.fc2, linear(self.fc1, x), "swiglu")
 
 
 class AdalnProj(nn.Module):

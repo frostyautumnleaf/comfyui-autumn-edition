@@ -30,6 +30,7 @@ import gc
 import os
 from contextlib import contextmanager, nullcontext
 import comfy.memory_management
+import comfy.multigpu_pins
 import comfy.system_memory
 import comfy.utils
 import comfy.quant_ops
@@ -954,7 +955,8 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
     models_temp = {}
     for m in models:
         models_temp[m] = None
-        for mm in m.model_patches_models():
+        # with its copies on other GPUs, if it is split over several
+        for mm in m.model_patches_models() + m.get_additional_models_with_key("multigpu"):
             models_temp[mm] = None
 
     models = list(models_temp)
@@ -1613,6 +1615,18 @@ def sync_stream(device, stream):
 
 
 def cast_to_gathered(tensors, r, non_blocking=False, stream=None, r2=None):
+    fills_pin = r is not None and r.device.type == "cpu" and getattr(r.untyped_storage(), "_comfy_hostbuf", None) is not None
+    if fills_pin:
+        comfy.multigpu_pins.fill_started(r)
+    try:
+        _cast_to_gathered(tensors, r, non_blocking=non_blocking, stream=stream, r2=r2)
+    finally:
+        comfy.multigpu_pins.read_queued(tensors)
+    if fills_pin:
+        comfy.multigpu_pins.fill_queued(r, tensors[0], stream, r2.device if r2 is not None else None)
+
+
+def _cast_to_gathered(tensors, r, non_blocking=False, stream=None, r2=None):
     wf_context = nullcontext()
     if stream is not None:
        wf_context = stream

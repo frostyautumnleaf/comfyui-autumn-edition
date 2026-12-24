@@ -1,5 +1,6 @@
 # MiniMax H3 video VAE: 3D causal CNN encoder + ViT3D decoder. The image VAEs pair the encoder with a single-frame ViT decoder.
 
+import contextlib
 import math
 
 import torch
@@ -564,6 +565,16 @@ class NonCausalViT3DDecoder(nn.Module):
 
 class MiniMaxH3VideoVAE(nn.Module):
     comfy_has_chunked_io = True
+    # set while several GPUs share the tiles: a comfy.multigpu_split.Split of the copies of this VAE
+    split = None
+
+    @contextlib.contextmanager
+    def multigpu_split(self, split):
+        self.split = split
+        try:
+            yield
+        finally:
+            del self.split
 
     def __init__(
         self,
@@ -732,7 +743,27 @@ class MiniMaxH3VideoVAE(nn.Module):
             return torch.cat([blended, b[tuple(slice_b_rest)]], dim=dim)
         return blended
 
-    def tiled_encode(self, x):
+    def _split_encode_tiles(self, x):
+        # every tile of every clip of x, in the order tiled_encode reads them, encoded on whichever GPU is free
+        split = self.split
+        y_idx, y_len, _ = self.split_tiles(x.shape[-2])
+        x_idx, x_len, _ = self.split_tiles(x.shape[-1])
+        spots = [(i, il, j, jl) for i, il in zip(y_idx, y_len) for j, jl in zip(x_idx, x_len)]
+        frames = x.shape[2]
+
+        def encode_tile(rank, index):
+            clip, spot = divmod(index, len(spots))
+            i, il, j, jl = spots[spot]
+            tile = x[:, :, clip * self.clip_length:(clip + 1) * self.clip_length, i:i + il, j:j + jl].to(split.devices[rank])
+            if frames > 1 and tile.shape[2] < self.clip_length:
+                tile = torch.cat([tile, tile[:, :, -1:].repeat(1, 1, self.clip_length - tile.shape[2], 1, 1)], dim=2)
+            vae = split.models[rank]
+            return vae._encode_moments(vae._normalize_pixels(tile))
+
+        return contextlib.closing(split.ordered_map(math.ceil(frames / self.clip_length) * len(spots), encode_tile))
+
+    def tiled_encode(self, x, tiles=None):
+        # tiles: iterator over this clip's encoded tiles, if they are encoded elsewhere (x then only gives the size)
         height, width = x.shape[-2], x.shape[-1]
         y_idx, y_len, y_overlap = self.split_tiles(height)
         x_idx, x_len, x_overlap = self.split_tiles(width)
@@ -741,6 +772,9 @@ class MiniMaxH3VideoVAE(nn.Module):
         for i_pos, i_len in zip(y_idx, y_len):
             row = []
             for j_pos, j_len in zip(x_idx, x_len):
+                if tiles is not None:
+                    row.append(next(tiles))
+                    continue
                 tile = x[..., i_pos:i_pos + i_len, j_pos:j_pos + j_len]
                 row.append(self._encode_moments(tile))
             rows.append(row)
@@ -774,7 +808,26 @@ class MiniMaxH3VideoVAE(nn.Module):
             group = slices[k:k + batch]
             yield from self._decode_pixels(torch.cat(group)).chunk(len(group))
 
-    def tiled_decode(self, z, frames=slice(None)):
+    def _split_decode_tiles(self, clips):
+        # every tile of every latent clip, in the order tiled_decode reads them, decoded on whichever GPU is free
+        split = self.split
+        y_idx, y_len, _ = self.split_tiles(clips[0].shape[-2] * self.vae_ratio)
+        x_idx, x_len, _ = self.split_tiles(clips[0].shape[-1] * self.vae_ratio)
+        groups = [range(k, min(k + 4, len(x_idx))) for k in range(0, len(x_idx), 4)]
+        jobs = [(clip, i, il, group) for clip in range(len(clips)) for i, il in zip(y_idx, y_len) for group in groups]
+
+        def decode_group(rank, index):
+            clip, i, il, group = jobs[index]
+            z_row = clips[clip][..., i // self.vae_ratio:(i + il) // self.vae_ratio, :].to(split.devices[rank])
+            return list(split.models[rank]._decode_tile_row(z_row, [x_idx[j] for j in group], [x_len[j] for j in group]))
+
+        with contextlib.closing(split.ordered_map(len(jobs), decode_group)) as decoded:
+            for group in decoded:
+                while len(group) > 0:
+                    yield group.pop(0)
+
+    def tiled_decode(self, z, frames=slice(None), decoded=None):
+        # decoded: iterator over this clip's decoded tiles, if they are decoded elsewhere (z then only gives the size)
         height, width = z.shape[-2] * self.vae_ratio, z.shape[-1] * self.vae_ratio
         y_idx, y_len, y_overlap = self.split_tiles(height)
         x_idx, x_len, x_overlap = self.split_tiles(width)
@@ -786,7 +839,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         out_y = 0
         for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len)):
             zi, zl = i_pos // self.vae_ratio, i_len // self.vae_ratio
-            tiles = self._decode_tile_row(z[..., zi:zi + zl, :], x_idx, x_len)
+            tiles = self._decode_tile_row(z[..., zi:zi + zl, :], x_idx, x_len) if decoded is None else decoded
             new_strip = None
             left_tail = None
             out_x = 0
@@ -820,7 +873,12 @@ class MiniMaxH3VideoVAE(nn.Module):
     def encode_temporal(self, x, device):
         # chunked input io: x may live on the CPU, clips move to the device as they encode
         z_list = []
-        for i in range(math.ceil(x.shape[2] / self.clip_length)):
+        num_clips = math.ceil(x.shape[2] / self.clip_length)
+        if self.split is not None and self.tiling:
+            with self._split_encode_tiles(x) as tiles:
+                z_list = [self.tiled_encode(x, tiles) for _ in range(num_clips)]
+            num_clips = 0
+        for i in range(num_clips):
             clip_x = x[:, :, i * self.clip_length:(i + 1) * self.clip_length, :, :].to(device)
             if clip_x.shape[2] < self.clip_length:
                 pad_frames = clip_x[:, :, -1:].repeat(1, 1, self.clip_length - clip_x.shape[2], 1, 1)
@@ -917,6 +975,9 @@ class MiniMaxH3VideoVAE(nn.Module):
         dec = output_buffer
         dec_overlap = None
         write_pos = 0
+        decoded = None
+        if self.split is not None and self.tiling:
+            decoded = self._split_decode_tiles([z[:, :, i * self.tokens_chunk_size:(i + 1) * self.tokens_chunk_size + self.token_overlap] for i in range(num_chunks)])
 
         def write_part(part):
             nonlocal write_pos
@@ -936,7 +997,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             t_end_idx = t_start_idx + self.tokens_chunk_size + self.token_overlap
             clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
 
-            clip_dec = self._adaptive_decode(clip_z)
+            clip_dec = self._adaptive_decode(clip_z) if decoded is None else self.tiled_decode(clip_z, decoded=decoded)
 
             for j in range(split_count):
                 f_start_idx = j * chunk_dec
@@ -971,7 +1032,11 @@ class MiniMaxH3VideoVAE(nn.Module):
             device = x.device
 
         if x.shape[2] == 1:
-            moments = self._adaptive_encode(self._normalize_pixels(x.to(device)))
+            if self.split is not None and self.tiling:
+                with self._split_encode_tiles(x) as tiles:
+                    moments = self.tiled_encode(x, tiles)
+            else:
+                moments = self._adaptive_encode(self._normalize_pixels(x.to(device)))
             moments = moments[:, :, -1:, :, :]
         else:
             moments = self.encode_temporal(x, device)

@@ -2,6 +2,7 @@ import bisect
 
 import comfy.model_management
 import comfy.memory_management
+import comfy.multigpu_pins
 import comfy.utils
 import comfy_aimdo.host_buffer
 import comfy_aimdo.torch
@@ -38,6 +39,7 @@ def _steal_pin(module, stack, buckets, size, priority, subset):
 
     # The victim's pin may still be the source of a queued copy, and the caller overwrites it next.
     comfy.model_management.sync_all_offload_streams()
+    comfy.multigpu_pins.stop_sharing()
     *_, victim = bucket.pop()
     module_pin = module._pins[subset]
     victim_pin = victim._pins[subset]
@@ -56,6 +58,9 @@ def _steal_pin(module, stack, buckets, size, priority, subset):
     return True
 
 def get_pin(module, subset="weights"):
+    source = comfy.multigpu_pins.source_of(module)
+    if source is not None:
+        return comfy.multigpu_pins.shared_pin(source, subset)
     pins = module.__dict__.get("_pins")
     module_pin = None if pins is None else pins.get(subset)
     pin = None if module_pin is None else module_pin.get("pin")
@@ -79,6 +84,9 @@ def get_pin(module, subset="weights"):
 def pin_memory(module, subset="weights", size=None):
     pin_state = module._pin_state
     if comfy.model_management.DISABLE_PINNED_MEMORY:
+        return
+    if comfy.multigpu_pins.source_of(module) is not None:
+        comfy.multigpu_pins.refuse_pin()
         return
 
     pin = get_pin(module, subset)

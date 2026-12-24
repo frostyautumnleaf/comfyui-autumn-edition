@@ -875,19 +875,13 @@ class Attention(nn.Module):
         if config.k_norm == "gemma3":
             self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, add=config.rms_norm_add, device=device, dtype=dtype)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        freqs_cis: Optional[torch.Tensor] = None,
-        optimized_attention=None,
-        past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        sliding_window: Optional[int] = None,
-    ):
+    def project_qkv(self, hidden_states, freqs_cis, linear=None):
+        """Normalized and rotated queries, keys and values, each [batch, heads, tokens, head_dim]. linear(layer, x) can replace how separate projections run."""
         batch_size, seq_length, _ = hidden_states.shape
-
         if self.merged_qkv:
             xq, xk, xv = self.qkv_proj(hidden_states).split((self.inner_size, self.kv_size, self.kv_size), dim=-1)
+        elif linear is not None:
+            xq, xk, xv = [linear(layer, hidden_states) for layer in (self.q_proj, self.k_proj, self.v_proj)]
         else:
             qkv = self.combined_qkv.forward(hidden_states)
             if qkv is NotImplemented:
@@ -907,6 +901,20 @@ class Attention(nn.Module):
             xk = self.k_norm(xk)
 
         xq, xk = apply_rope(xq, xk, freqs_cis=freqs_cis)
+        return xq, xk, xv
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        freqs_cis: Optional[torch.Tensor] = None,
+        optimized_attention=None,
+        past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        sliding_window: Optional[int] = None,
+    ):
+        batch_size, seq_length, _ = hidden_states.shape
+
+        xq, xk, xv = self.project_qkv(hidden_states, freqs_cis)
 
         fixed_cache = past_key_value if isinstance(past_key_value, FixedKV) else None
         if fixed_cache is not None:

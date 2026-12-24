@@ -2472,6 +2472,7 @@ async def init_builtin_extra_nodes():
         "nodes_minimax_music.py",
         "nodes_yue2.py",
         "nodes_minimax_h3.py",
+        "nodes_minimax_h3_multigpu.py",
         "nodes_lt.py",
         "nodes_lt_keyframes.py",
         "nodes_hooks.py",
